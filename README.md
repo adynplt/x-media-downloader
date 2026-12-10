@@ -2,12 +2,20 @@
 
 A userscript that adds a download button to posts on [x.com](https://x.com). It saves photos, videos and GIFs in their original quality with one click.
 
+<p align="center">
+  <img src="docs/action-bar.png" width="598" alt="Download button at the end of a post's action bar, next to Bookmark and Share">
+</p>
+
 - **Download button in the action bar**, styled like X's own buttons (follows X's light/dark theme).
 - **Per-photo button** shows when you hover a photo and downloads just that photo.
 - **Original quality**: photos are fetched with `name=orig`, and videos and GIFs use the highest-bitrate MP4.
 - **Only the post you're looking at**: media from a quoted post is never downloaded. If a post has no media of its own, it gets no button.
 - **Configurable file names** with tokens and a live preview.
 - **No extra API calls** for anything on screen: media is read from X's own in-page data (its Relay store). The public syndication endpoint is used only as a fallback.
+
+<p align="center">
+  <img src="docs/photo-button.jpg" width="240" alt="Download button in the corner of a photo, shown on hover">
+</p>
 
 ## Install
 
@@ -29,6 +37,10 @@ The first time you download, Tampermonkey asks once for downloads permission. Cl
 ## Settings
 
 Tampermonkey menu → **Settings…**
+
+<p align="center">
+  <img src="docs/settings.png" width="481" alt="Settings panel: filename template field with live preview, clickable tokens, Default / Cancel / Save">
+</p>
 
 | Token | Value |
 |---|---|
