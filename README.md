@@ -10,12 +10,29 @@ A userscript that adds a download button to posts on [x.com](https://x.com). It 
 - **Per-photo button** shows when you hover a photo and downloads just that photo.
 - **Original quality**: photos are fetched with `name=orig`, and videos and GIFs use the highest-bitrate MP4.
 - **Only the post you're looking at**: media from a quoted post is never downloaded. If a post has no media of its own, it gets no button.
+- **Works in replies too**: every reply that has its own photos, videos or GIFs gets its own button and downloads only that reply's media.
 - **Configurable file names** with tokens and a live preview.
 - **No extra API calls** for anything on screen: media is read from X's own in-page data (its Relay store). The public syndication endpoint is used only as a fallback.
 
 <p align="center">
   <img src="docs/photo-button.jpg" width="240" alt="Download button in the corner of a photo, shown on hover">
 </p>
+
+### Replies
+
+In a thread, each reply with media gets its own button. Below, [@NASAHubble replies to its own post](https://x.com/NASAHubble/status/2130727748322607449) with a photo:
+
+<p align="center">
+  <img src="docs/reply.jpg" width="568" alt="A reply by @NASAHubble with a galaxy photo; the reply's own download button is highlighted at the right end of its action bar">
+</p>
+
+Clicking that reply's button with Tampermonkey requested only the reply's own photo, saved under the reply's ID, not the parent post's:
+
+```text
+twitter_media_harvest/2130727756824564091.jpg  <=  https://pbs.twimg.com/media/HZHdmdDWkAA0F2k?format=jpg&name=orig
+```
+
+The file was the original-quality JPEG, 2.0 MB.
 
 ## Install
 
