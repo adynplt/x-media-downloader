@@ -17,6 +17,15 @@ A userscript that adds a download button to posts on [x.com](https://x.com). It 
 
 Tampermonkey checks this URL for updates automatically.
 
+### Chrome / Edge
+
+Chrome only lets extensions run userscripts after you allow it:
+
+- Open `chrome://extensions` → Tampermonkey → **Details** → turn on **Allow User Scripts**.
+- On older Chrome versions, turn on **Developer mode** at the top right of `chrome://extensions` instead.
+
+The first time you download, Tampermonkey asks once for downloads permission. Click **Ok**, then **Allow** in Chrome's dialog.
+
 ## Settings
 
 Tampermonkey menu → **Settings…**

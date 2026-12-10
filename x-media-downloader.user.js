@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Media Downloader
 // @namespace    x-media-downloader
-// @version      3.3.0
+// @version      3.3.1
 // @description  One-click download of original-quality photos, videos and GIFs on x.com.
 // @author       adynplt
 // @license      MIT
@@ -38,7 +38,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '3.3.0';
+  const VERSION = '3.3.1';
   // Same as the old Firefox extension's saved setting. Several files per post: Firefox appends (1), (2), …
   const DEFAULT_TEMPLATE = 'twitter_media_harvest/{tweetId}.{ext}';
   const ID = /^\d{1,25}$/;
@@ -260,6 +260,8 @@
     try {
       const items = await resolveItems(ref);
       if (!items.length) throw new Error('No downloadable media found');
+      // On first use Tampermonkey may show a one-time downloads permission prompt; this waits for it.
+      setState(btn, 'busy', `Downloading ${items.length} file${items.length === 1 ? '' : 's'}…`);
       const n = await downloadItems(items);
       setState(btn, 'ok', `Downloading ${n} file${n === 1 ? '' : 's'}`);
     } catch (err) {
