@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Media Downloader
 // @namespace    x-media-downloader
-// @version      3.3.1
+// @version      3.3.2
 // @description  One-click download of original-quality photos, videos and GIFs on x.com.
 // @author       adynplt
 // @license      MIT
@@ -38,7 +38,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '3.3.1';
+  const VERSION = '3.3.2';
   // Same as the old Firefox extension's saved setting. Several files per post: Firefox appends (1), (2), …
   const DEFAULT_TEMPLATE = 'twitter_media_harvest/{tweetId}.{ext}';
   const ID = /^\d{1,25}$/;
@@ -110,11 +110,23 @@
 
   let relayEnv = null;
 
+  // React's "__reactFiber$<random>" key is the same on every node of the page: look it up once
+  // instead of Object.keys() on each call (slow through Firefox's Xray wrapper).
+  let fiberKey = '';
+  function fiberOf(el) {
+    const node = raw(el);
+    if (!node) return null;
+    if (!fiberKey || !(fiberKey in node)) {
+      const key = Object.keys(node).find((k) => k.startsWith('__reactFiber$'));
+      if (!key) return null;
+      fiberKey = key;
+    }
+    return node[fiberKey];
+  }
+
   function findRelayEnv(el) {
     if (relayEnv) return relayEnv;
-    const node = raw(el);
-    const key = Object.keys(node).find((k) => k.startsWith('__reactFiber$'));
-    let fiber = key ? node[key] : null;
+    let fiber = fiberOf(el);
     for (let i = 0; fiber && i < 1500; i++, fiber = fiber.return) {
       const p = fiber.memoizedProps;
       const env = p && ((p.value && p.value.environment) || p.environment);
@@ -212,13 +224,19 @@
     return segments.join('/');
   }
 
-  function gmDownload(url, name) {
+  // Tampermonkey "native" mode fetches the whole file first and only then hands it to the browser,
+  // so the download shows up when it is already finished. "browser" mode starts it right away.
+  const DOWNLOAD_MODE = (typeof GM_info !== 'undefined' && GM_info && GM_info.downloadMode) || '';
+  let modeHintShown = false;
+
+  function gmDownload(url, name, onprogress) {
     return new Promise((resolve, reject) => {
       GM_download({
         url,
         name,
         saveAs: false,
         conflictAction: 'uniquify',
+        onprogress,
         onload: resolve,
         onerror: (e) => reject(new Error((e && (e.error || e.details)) || 'Download failed')),
         ontimeout: () => reject(new Error('Timed out')),
@@ -226,12 +244,25 @@
     });
   }
 
-  async function downloadItems(items) {
+  /** `onPercent(0..100)` fires while Tampermonkey reports progress (native mode only). */
+  async function downloadItems(items, onPercent) {
     const template = getTemplate();
+    const loaded = new Array(items.length).fill(0);
+    const total = new Array(items.length).fill(0);
+    let last = -1;
+    const progress = (i) => (e) => {
+      if (!e || !(e.total > 0)) return;
+      loaded[i] = e.loaded;
+      total[i] = e.total;
+      // Percent only once every file reported a size, otherwise the first small file reads as 100%.
+      if (total.includes(0)) return;
+      const pct = Math.floor((100 * loaded.reduce((a, b) => a + b, 0)) / total.reduce((a, b) => a + b, 0));
+      if (pct !== last) onPercent((last = pct));
+    };
     const results = await Promise.allSettled(
-      items.map((it) => {
+      items.map((it, i) => {
         if (!MEDIA_HOSTS.has(new URL(it.url).hostname)) return Promise.reject(new Error('Refusing non-X media URL'));
-        return gmDownload(it.url, buildPath(template, it));
+        return gmDownload(it.url, buildPath(template, it), progress(i));
       })
     );
     const ok = results.filter((r) => r.status === 'fulfilled').length;
@@ -240,13 +271,19 @@
   }
 
   async function resolveItems(ref) {
+    const t0 = performance.now();
     let items = null;
+    let source = 'relay';
     try {
       items = fromRelay(ref.tweetId, ref.el);
     } catch (e) {
       console.warn('[XMD] Relay lookup failed', e);
     }
-    if (!items || !items.length) items = await syndication(ref.tweetId);
+    if (!items || !items.length) {
+      source = 'syndication';
+      items = await syndication(ref.tweetId);
+    }
+    console.debug(`[XMD] ${ref.tweetId}: ${items.length} item(s) via ${source} in ${Math.round(performance.now() - t0)} ms`);
     if (ref.index) {
       const one = items.filter((it) => it.index === ref.index);
       if (one.length) items = one;
@@ -261,9 +298,17 @@
       const items = await resolveItems(ref);
       if (!items.length) throw new Error('No downloadable media found');
       // On first use Tampermonkey may show a one-time downloads permission prompt; this waits for it.
-      setState(btn, 'busy', `Downloading ${items.length} file${items.length === 1 ? '' : 's'}…`);
-      const n = await downloadItems(items);
+      const label = `Downloading ${items.length} file${items.length === 1 ? '' : 's'}…`;
+      setState(btn, 'busy', label);
+      const n = await downloadItems(items, (pct) => setState(btn, 'busy', `${label} ${pct}%`));
       setState(btn, 'ok', `Downloading ${n} file${n === 1 ? '' : 's'}`);
+      if (DOWNLOAD_MODE === 'native' && !modeHintShown) {
+        modeHintShown = true;
+        console.info(
+          '[XMD] Tampermonkey Download Mode is "Native": each file is fetched completely before the browser shows it. ' +
+            'Set Tampermonkey > Settings (Advanced) > Downloads BETA > Download Mode to "Browser API" for instant start.'
+        );
+      }
     } catch (err) {
       console.warn('[XMD]', err);
       setState(btn, 'err', (err && err.message) || String(err));
@@ -324,9 +369,7 @@
   /** The article's own tweet id from React props (`tweet.permalink.restId`, a few fibers above <article>). */
   function fiberTweetId(article) {
     try {
-      const node = raw(article);
-      const key = Object.keys(node).find((k) => k.startsWith('__reactFiber$'));
-      let fiber = key ? node[key] : null;
+      let fiber = fiberOf(article);
       for (let i = 0; fiber && i < 12; i++, fiber = fiber.return) {
         const p = fiber.memoizedProps;
         const id = p && p.tweet && p.tweet.permalink && p.tweet.permalink.restId;
@@ -398,15 +441,18 @@
     return btn;
   }
 
-  function mountArticle(article) {
+  function mountArticle(article, refOf) {
+    // Cheap checks first: most articles on a scan are already mounted or have no media.
+    for (const w of article.querySelectorAll('.xmd-wrap')) if (w.closest('article') === article) return;
+    if (!article.querySelector(MEDIA_SEL)) return;
     // Action bar of this article (not of a nested/quoted one).
     let bar = null;
     for (const g of article.querySelectorAll(BAR_SEL)) {
       if (g.closest('article') === article && g.querySelector('[data-engagement-action]')) bar = g;
     }
-    if (!bar || bar.querySelector('.xmd-wrap') || !article.querySelector(MEDIA_SEL)) return;
+    if (!bar) return;
     // Media on screen may belong only to a quoted tweet: skip when the store says this tweet has none.
-    const ref = articleRef(article);
+    const ref = refOf(article);
     if (ref) {
       let own = null;
       try {
@@ -428,31 +474,50 @@
     cluster.appendChild(wrap);
   }
 
-  function mountTile(a) {
-    if (a.querySelector(':scope > .xmd-btn--tile')) return;
+  /** DOM/logic checks only, no layout reads. */
+  function isTileCandidate(a, refOf) {
+    if (a.querySelector(':scope > .xmd-btn--tile')) return false;
     const tile = parseHref(a);
-    if (!tile) return;
+    if (!tile) return false;
     // Inside a post, only its own photos: quoted posts render as a nested <article>,
     // and their media links carry the quoted id.
     const article = a.closest('article');
-    if (article && article.parentElement && article.parentElement.closest('article')) return;
-    const own = article && articleRef(article);
-    if (own && own.tweetId !== tile.tweetId) return;
-    const r = a.getBoundingClientRect();
-    if (r.width < 40 || r.height < 40) return; // text links, not media
-    if (getComputedStyle(a).position === 'static') a.classList.add('xmd-tile-host');
-    a.appendChild(
-      makeButton('Download this item', 'tile', (btn) => {
-        const host = btn.closest('a');
-        const ref = parseHref(host);
-        return ref && Object.assign(ref, { el: host });
-      })
-    );
+    if (article && article.parentElement && article.parentElement.closest('article')) return false;
+    const own = article && refOf(article);
+    return !(own && own.tweetId !== tile.tweetId);
+  }
+
+  function mountTiles(refOf) {
+    const todo = [];
+    for (const a of document.querySelectorAll(TILE_SEL)) if (isTileCandidate(a, refOf)) todo.push(a);
+    // All layout reads first, then all writes: one reflow per scan instead of one per tile.
+    const fit = [];
+    for (const a of todo) {
+      const r = a.getBoundingClientRect();
+      if (r.width < 40 || r.height < 40) continue; // text links, not media
+      fit.push([a, getComputedStyle(a).position === 'static']);
+    }
+    for (const [a, isStatic] of fit) {
+      if (isStatic) a.classList.add('xmd-tile-host');
+      a.appendChild(
+        makeButton('Download this item', 'tile', (btn) => {
+          const host = btn.closest('a');
+          const ref = parseHref(host);
+          return ref && Object.assign(ref, { el: host });
+        })
+      );
+    }
   }
 
   function scan() {
-    for (const article of document.querySelectorAll('article')) mountArticle(article);
-    for (const a of document.querySelectorAll(TILE_SEL)) mountTile(a);
+    // articleRef per article once per scan (bar + every tile of the post share it).
+    const refs = new Map();
+    const refOf = (article) => {
+      if (!refs.has(article)) refs.set(article, articleRef(article));
+      return refs.get(article);
+    };
+    for (const article of document.querySelectorAll('article')) mountArticle(article, refOf);
+    mountTiles(refOf);
   }
 
   let scanTimer = 0;

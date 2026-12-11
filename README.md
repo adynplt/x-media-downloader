@@ -38,7 +38,7 @@ The file was the original-quality JPEG, 2.0 MB.
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) (Firefox, Chrome, Edge, Safari).
 2. Open [`x-media-downloader.user.js`](https://raw.githubusercontent.com/adynplt/x-media-downloader/main/x-media-downloader.user.js). Tampermonkey shows an install page.
-3. **Recommended:** Tampermonkey → Settings (Config mode: *Advanced*) → **Downloads BETA** → Download Mode: **Browser API**. Without it, subfolders in the file name are ignored.
+3. **Recommended:** Tampermonkey → Settings (Config mode: *Advanced*) → **Downloads BETA** → Download Mode: **Browser API**. Without it, subfolders in the file name are ignored, and every file is fetched in full before the browser shows the download (slow start for videos).
 
 Tampermonkey checks this URL for updates automatically.
 
