@@ -7,12 +7,12 @@ A userscript that adds a download button to posts on [x.com](https://x.com). It 
 </p>
 
 - **Download button in the action bar**, styled like X's own buttons (follows X's light/dark theme).
-- **Per-photo button** shows when you hover a photo and downloads just that photo.
-- **Original quality**: photos are fetched with `name=orig`, and videos and GIFs use the highest-bitrate MP4.
+- **Per-photo button** downloads just that photo. Hover or focus to show it; on touchscreens it stays visible.
+- **Original quality**: photos use `name=orig`. Videos and GIFs use the highest-bitrate MP4, preferring higher resolution when bitrates tie or are missing.
 - **Only the post you're looking at**: media from a quoted post is never downloaded. If a post has no media of its own, it gets no button.
 - **Works in replies too**: every reply that has its own photos, videos or GIFs gets its own button and downloads only that reply's media.
 - **Configurable file names** with tokens and a live preview.
-- **No extra API calls** for anything on screen: media is read from X's own in-page data (its Relay store). The public syndication endpoint is used only as a fallback.
+- **Local lookup first**: the script reads X's in-page data (Relay). It only requests public fallback data on click if media information is missing.
 
 <p align="center">
   <img src="docs/photo-button.jpg" width="240" alt="Download button in the corner of a photo, shown on hover">
@@ -67,10 +67,10 @@ Tampermonkey menu → **Settings…**
 | `{index}` | media number in the post, starting at 0 |
 | `{ext}` | `jpg`, `png`, `mp4`, … |
 | `{kind}` | `image`, `video` or `gif` |
-| `{date}` | post date, `YYYY-MM-DD` |
-| `{time}` | post time, `HHMMSS` |
+| `{date}` | post date in your local time zone, `YYYY-MM-DD` |
+| `{time}` | post time in your local time zone, `HHMMSS` |
 
-The default is `twitter_media_harvest/{tweetId}.{ext}`. Paths are relative to your Downloads folder, and `/` creates subfolders. If one post has several files with the same name, the browser adds ` (1)`, ` (2)`, ….
+The default is `twitter_media_harvest/{tweetId}.{ext}`. Paths are relative to your Downloads folder, and `/` creates subfolders. Within a batch, repeated names get ` (1)`, ` (2)`, … in post order. Use `{tweetId}_{index}.{ext}` for consistent numbering even when downloading one photo at a time.
 
 ## How it works
 
@@ -79,11 +79,11 @@ The default is `twitter_media_harvest/{tweetId}.{ext}`. Paths are relative to yo
 | X's Relay store: record `Tweet:<id>` → `media_entities2` → `video_info.variants` | everything rendered on the page |
 | `cdn.syndication.twimg.com/tweet-result` | fallback for public posts |
 
-The post ID comes from the post's React props (`tweet.permalink.restId`), not from link order. That way a quoted post's link is never mistaken for the main one.
+The script uses the post's React ID (`tweet.permalink.restId`) or an unambiguous timestamp or permalink within that post. It skips nested quotes and does not use the page URL to identify replies. If the selected item is unavailable, the script reports an error instead of downloading the other items.
 
 ## Troubleshooting
 
-Open the browser console on x.com and look for lines starting with `[XMD]`. On startup you should see `[XMD] X Media Downloader <version> loaded`. If a button turns red, hover it to see the error.
+Open the browser console on x.com and look for lines starting with `[XMD]`. On startup you should see `[XMD] X Media Downloader <version> loaded`. Amber means some files failed or were unavailable; red means none were downloaded. Hover the button for details.
 
 X changes its frontend often. If buttons stop appearing, please [open an issue](https://github.com/adynplt/x-media-downloader/issues) with a link to the post and the `[XMD]` console lines.
 

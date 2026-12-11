@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Media Downloader
 // @namespace    x-media-downloader
-// @version      3.3.2
+// @version      3.4.0
 // @description  One-click download of original-quality photos, videos and GIFs on x.com.
 // @author       adynplt
 // @license      MIT
@@ -19,7 +19,6 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_addStyle
-// @grant        unsafeWindow
 // @connect      cdn.syndication.twimg.com
 // @connect      pbs.twimg.com
 // @connect      video.twimg.com
@@ -38,8 +37,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '3.3.2';
-  // Same as the old Firefox extension's saved setting. Several files per post: Firefox appends (1), (2), …
+  const INFO = typeof GM_info === 'undefined' ? null : GM_info;
   const DEFAULT_TEMPLATE = 'twitter_media_harvest/{tweetId}.{ext}';
   const ID = /^\d{1,25}$/;
   const MEDIA_HOSTS = new Set(['pbs.twimg.com', 'video.twimg.com']);
@@ -50,65 +48,66 @@
 
   // ==== media parsing ======================================================
 
-  const PHOTO_EXT = /\.(jpe?g|png|webp|gif)$/i;
+  const PHOTO_EXT = /\.(jpe?g|png|webp|gif|avif)$/i;
 
-  /** pbs.twimg.com/media/ID.jpg -> pbs.twimg.com/media/ID?format=jpg&name=orig */
-  function photo(src) {
+  function mediaUrl(src) {
+    if (!src) return null;
     try {
-      const u = new URL(String(src));
-      const m = u.pathname.match(PHOTO_EXT);
-      let ext = (u.searchParams.get('format') || (m && m[1]) || 'jpg').toLowerCase();
-      if (ext === 'jpeg') ext = 'jpg';
-      if (m) u.pathname = u.pathname.slice(0, -m[0].length);
-      u.search = '';
-      u.searchParams.set('format', ext);
-      u.searchParams.set('name', 'orig');
-      return { url: u.href, ext };
+      const url = new URL(src);
+      return url.protocol === 'https:' && MEDIA_HOSTS.has(url.hostname) ? url : null;
     } catch {
       return null;
     }
   }
 
+  /** pbs.twimg.com/media/ID.jpg -> pbs.twimg.com/media/ID?format=jpg&name=orig */
+  function photo(src) {
+    const u = mediaUrl(src);
+    if (!u) return null;
+    const m = u.pathname.match(PHOTO_EXT);
+    let ext = (u.searchParams.get('format') || m?.[1] || 'jpg').toLowerCase();
+    if (!/^(?:jpe?g|png|webp|gif|avif)$/.test(ext)) return null;
+    if (ext === 'jpeg') ext = 'jpg';
+    if (m) u.pathname = u.pathname.slice(0, -m[0].length);
+    u.search = `?format=${ext}&name=orig`;
+    return { url: u.href, ext };
+  }
+
+  function pixels(v) {
+    const match = String(v.url).match(/\/(\d+)x(\d+)\//);
+    return (Number(v.width) * Number(v.height)) || (match ? Number(match[1]) * Number(match[2]) : 0);
+  }
+
   function bestMp4(variants) {
     let best = null;
+    let rate = -1;
     for (const v of variants || []) {
-      if (!v || v.content_type !== 'video/mp4' || !v.url) continue;
-      if (!best || (v.bitrate || 0) > (best.bitrate || 0)) best = v;
+      if (v?.content_type !== 'video/mp4' || !mediaUrl(v.url)) continue;
+      const bitrate = Number(v.bitrate) || 0;
+      if (!best || bitrate > rate || (bitrate === rate && pixels(v) > pixels(best))) {
+        best = v;
+        rate = bitrate;
+      }
     }
     return best;
   }
 
-  /** X media entities -> download items. `list`: [{type, media_url_https, video_info:{variants}, ext_media_availability}] */
-  function fromMedia(list, tweetId, handle) {
-    const out = [];
-    list.forEach((m, i) => {
-      if (!m) return;
-      const status = m.ext_media_availability && m.ext_media_availability.status;
-      if (status && status !== 'Available') return;
-      const index = i + 1; // matches x.com's /photo/N
-      if (m.type === 'photo') {
-        const p = photo(m.media_url_https);
-        if (p) out.push({ kind: 'image', url: p.url, ext: p.ext, index, tweetId, handle });
-      } else if (m.type === 'video' || m.type === 'animated_gif') {
-        const v = bestMp4(m.video_info && m.video_info.variants);
-        if (v) {
-          out.push({
-            kind: m.type === 'animated_gif' ? 'gif' : 'video',
-            url: String(v.url),
-            ext: 'mp4',
-            index,
-            tweetId,
-            handle,
-          });
-        }
-      }
-    });
-    return out;
+  // Keep positions intact: undefined = incomplete (try fallback), null = explicitly unavailable.
+  function mediaSlot(m, index, tweetId, handle) {
+    if (!m) return undefined;
+    const status = m.ext_media_availability?.status;
+    if (status && status !== 'Available') return null;
+    if (m.type === 'photo') {
+      const p = photo(m.media_url_https);
+      if (p) return { kind: 'image', ...p, index, tweetId, handle };
+    } else if (m.type === 'video' || m.type === 'animated_gif') {
+      const v = bestMp4(m.video_info?.variants);
+      if (v) return { kind: m.type === 'video' ? 'video' : 'gif', url: String(v.url), ext: 'mp4', index, tweetId, handle };
+    }
+    return undefined;
   }
 
   // ==== source 1: Relay store =============================================
-
-  let relayEnv = null;
 
   // React's "__reactFiber$<random>" key is the same on every node of the page: look it up once
   // instead of Object.keys() on each call (slow through Firefox's Xray wrapper).
@@ -124,47 +123,55 @@
     return node[fiberKey];
   }
 
-  function findRelayEnv(el) {
-    if (relayEnv) return relayEnv;
-    let fiber = fiberOf(el);
-    for (let i = 0; fiber && i < 1500; i++, fiber = fiber.return) {
-      const p = fiber.memoizedProps;
-      const env = p && ((p.value && p.value.environment) || p.environment);
-      if (env && typeof env.getStore === 'function') return (relayEnv = env);
+  // Resolve against the current tree, not an environment left over from an earlier SPA route.
+  function relayRecord(ref) {
+    try {
+      let fiber = fiberOf(ref.el);
+      for (let i = 0; fiber && i < 256; i++, fiber = fiber.return) {
+        const props = fiber.memoizedProps;
+        const env = props?.value?.environment || props?.environment;
+        if (typeof env?.getStore !== 'function') continue;
+        const src = env.getStore().getSource();
+        const tw = src.get(btoa('Tweet:' + ref.tweetId));
+        if (!tw || (tw.rest_id && String(tw.rest_id) !== ref.tweetId)) return null;
+        return { src, tw };
+      }
+    } catch (err) {
+      console.warn('[XMD] Relay lookup failed', err);
     }
     return null;
   }
 
-  /** @returns the tweet's own items (never its quoted tweet's), or null when the tweet isn't in the store. */
-  function fromRelay(tweetId, el) {
-    const env = findRelayEnv(el);
-    if (!env) return null;
-    const src = env.getStore().getSource();
-    const get = (r) => (r && r.__ref ? src.get(r.__ref) : null);
-    const list = (r) => (r && r.__refs ? Array.from(r.__refs, (id) => src.get(id)) : []);
-
-    const tw = src.get(btoa('Tweet:' + tweetId));
-    if (!tw) return null;
-    const media = list(tw.media_entities2).map(
-      (m) =>
-        m && {
-          type: m.type,
-          media_url_https: m.media_url_https,
-          ext_media_availability: get(m.ext_media_availability),
-          video_info: m.video_info ? { variants: list((get(m.video_info) || {}).variants) } : null,
-        }
-    );
+  function fromRelay(ref) {
+    const record = relayRecord(ref);
+    if (!record) return [];
+    const { src, tw } = record;
+    const ids = tw.media_entities2?.__refs;
+    if (!ids?.length) return [];
+    const get = (r) => r?.__ref ? src.get(r.__ref) : null;
     const core = get(tw.core);
-    const user = get(get(core && core.user_results) && get(core.user_results).result);
-    const ucore = user && get(user.core);
-    return fromMedia(media, String(tw.rest_id || tweetId), String((ucore && ucore.screen_name) || ''));
+    const results = get(core?.user_results);
+    const user = get(results?.result);
+    const handle = String(get(user?.core)?.screen_name || ref.handle);
+    return Array.from(ids, (id, i) => {
+      if (!id || (ref.index && i + 1 !== ref.index)) return undefined;
+      const m = src.get(id);
+      if (!m) return undefined;
+      const variants = get(m.video_info)?.variants?.__refs;
+      return mediaSlot({
+        type: m.type,
+        media_url_https: m.media_url_https,
+        ext_media_availability: get(m.ext_media_availability),
+        video_info: variants && { variants: Array.from(variants, (key) => key && src.get(key)) },
+      }, i + 1, ref.tweetId, handle);
+    });
   }
 
   // ==== source 2: syndication =============================================
 
-  function syndication(tweetId) {
+  function syndication({ tweetId, handle }) {
     const token = ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'GET',
         url: `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&lang=en&token=${token}`,
@@ -172,16 +179,20 @@
         timeout: 10000,
         onload: (r) => {
           try {
+            if (r.status !== 200) throw new Error(`Media lookup failed (HTTP ${r.status})`);
             const data = JSON.parse(r.responseText);
-            const id = String((data && data.id_str) || '');
-            if (ID.test(id) && Array.isArray(data.mediaDetails)) {
-              return resolve(fromMedia(data.mediaDetails, id, (data.user && data.user.screen_name) || ''));
+            if (data?.id_str !== tweetId || !Array.isArray(data.mediaDetails)) {
+              throw new Error('No matching public media found');
             }
-          } catch {}
-          resolve([]);
+            const author = data.user?.screen_name || handle;
+            resolve(data.mediaDetails.map((m, i) => mediaSlot(m, i + 1, tweetId, author)));
+          } catch (err) {
+            reject(err);
+          }
         },
-        onerror: () => resolve([]),
-        ontimeout: () => resolve([]),
+        onerror: () => reject(new Error('Media lookup failed')),
+        onabort: () => reject(new Error('Media lookup cancelled')),
+        ontimeout: () => reject(new Error('Media lookup timed out')),
       });
     });
   }
@@ -194,30 +205,34 @@
 
   /** Strip characters Windows/Firefox reject in a path segment. */
   function cleanSegment(s) {
-    return String(s)
+    const part = String(s)
       .replace(/[\u0000-\u001f<>:"|?*\\/]/g, '_')
-      .replace(/^[\s.]+|[\s.]+$/g, '')
-      .slice(0, 120);
+      .replace(/^[\s.]+/, '')
+      .slice(0, 120)
+      .replace(/[\s.]+$/, '');
+    return /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(part) ? '_' + part : part;
   }
 
   function buildPath(template, item) {
-    const created = new Date(Number((BigInt(item.tweetId) >> 22n) + TWITTER_EPOCH));
+    const created = /\{(?:date|time)\}/.test(template)
+      ? new Date(Number((BigInt(item.tweetId) >> 22n) + TWITTER_EPOCH))
+      : null;
     const pad = (n) => String(n).padStart(2, '0');
     const tokens = {
       handle: item.handle || 'unknown',
       tweetId: item.tweetId,
-      tweetId64: btoa(item.tweetId).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+      get tweetId64() { return btoa(item.tweetId).replace(/=+$/, ''); }, // decimal digits never encode to + or /
       index: String(item.index - 1), // 0-based in filenames, like the old extension
       ext: item.ext,
       kind: item.kind,
-      date: `${created.getFullYear()}-${pad(created.getMonth() + 1)}-${pad(created.getDate())}`,
-      time: `${pad(created.getHours())}${pad(created.getMinutes())}${pad(created.getSeconds())}`,
+      get date() { return `${created.getFullYear()}-${pad(created.getMonth() + 1)}-${pad(created.getDate())}`; },
+      get time() { return `${pad(created.getHours())}${pad(created.getMinutes())}${pad(created.getSeconds())}`; },
     };
-    const filled = template.replace(/\{(\w+)\}/g, (m, k) => (k in tokens ? cleanSegment(tokens[k]) : m));
+    const filled = template.replace(/\{(\w+)\}/g, (m, k) => Object.hasOwn(tokens, k) ? cleanSegment(tokens[k]) : m);
     const segments = filled
       .split(/[\\/]+/)
       .map(cleanSegment)
-      .filter((s) => s && s !== '.' && s !== '..');
+      .filter(Boolean);
     if (!segments.length) segments.push(`${item.tweetId}_${item.index}`);
     const last = segments[segments.length - 1];
     if (!last.toLowerCase().endsWith('.' + item.ext)) segments[segments.length - 1] = last + '.' + item.ext;
@@ -226,7 +241,6 @@
 
   // Tampermonkey "native" mode fetches the whole file first and only then hands it to the browser,
   // so the download shows up when it is already finished. "browser" mode starts it right away.
-  const DOWNLOAD_MODE = (typeof GM_info !== 'undefined' && GM_info && GM_info.downloadMode) || '';
   let modeHintShown = false;
 
   function gmDownload(url, name, onprogress) {
@@ -239,9 +253,21 @@
         onprogress,
         onload: resolve,
         onerror: (e) => reject(new Error((e && (e.error || e.details)) || 'Download failed')),
+        onabort: () => reject(new Error('Download cancelled')),
         ontimeout: () => reject(new Error('Timed out')),
       });
     });
+  }
+
+  // Bar and tile clicks can overlap. Share the transfer, not just the initial lookup.
+  const transfers = new Map();
+  function downloadOnce(item, name, progress) {
+    const key = `${item.tweetId}:${item.index}`;
+    if (!transfers.has(key)) {
+      const task = gmDownload(item.url, name, progress).finally(() => transfers.delete(key));
+      transfers.set(key, task);
+    }
+    return transfers.get(key);
   }
 
   /** `onPercent(0..100)` fires while Tampermonkey reports progress (native mode only). */
@@ -259,50 +285,69 @@
       const pct = Math.floor((100 * loaded.reduce((a, b) => a + b, 0)) / total.reduce((a, b) => a + b, 0));
       if (pct !== last) onPercent((last = pct));
     };
-    const results = await Promise.allSettled(
-      items.map((it, i) => {
-        if (!MEDIA_HOSTS.has(new URL(it.url).hostname)) return Promise.reject(new Error('Refusing non-X media URL'));
-        return gmDownload(it.url, buildPath(template, it), progress(i));
-      })
-    );
-    const ok = results.filter((r) => r.status === 'fulfilled').length;
-    if (!ok) throw results.find((r) => r.status === 'rejected').reason;
-    return ok;
+    const names = new Map();
+    const results = await Promise.allSettled(items.map((item, i) => {
+      const path = buildPath(template, item);
+      // Number collisions in media order, not in network completion order.
+      const n = names.get(path) || 0;
+      names.set(path, n + 1);
+      const name = n ? path.replace(/\.[^.]+$/, ` (${n}).${item.ext}`) : path;
+      return downloadOnce(item, name, progress(i));
+    }));
+    const failures = results.filter((result) => result.status === 'rejected');
+    if (failures.length === items.length) throw failures[0].reason;
+    for (const failure of failures) console.warn('[XMD] Download failed', failure.reason);
+    return items.length - failures.length;
   }
 
   async function resolveItems(ref) {
-    const t0 = performance.now();
-    let items = null;
-    let source = 'relay';
+    let slots = [];
     try {
-      items = fromRelay(ref.tweetId, ref.el);
-    } catch (e) {
-      console.warn('[XMD] Relay lookup failed', e);
+      slots = fromRelay(ref);
+    } catch (err) {
+      console.warn('[XMD] Incomplete Relay data', err);
     }
-    if (!items || !items.length) {
-      source = 'syndication';
-      items = await syndication(ref.tweetId);
+    // A shorter list may have lost a middle entry. Its positions cannot identify a tile.
+    const short = slots.length < ref.expected;
+    const missing = ref.index
+      ? slots[ref.index - 1] !== null && (short || !slots[ref.index - 1])
+      : !slots.length || short || slots.includes(undefined);
+    if (missing) {
+      try {
+        const fallback = await syndication(ref);
+        // Do not splice a compacted public list into a longer one: [A, C] would turn
+        // [A, missing, C] into [A, C, C] and falsely report a complete download.
+        if (fallback.length < slots.length || (ref.index && fallback.length < ref.expected)) {
+          throw new Error('Could not confirm the requested media position');
+        }
+        const replace = fallback.length > slots.length;
+        for (let i = 0; i < fallback.length; i++) {
+          if (slots[i] === undefined || (replace && slots[i] !== null)) slots[i] = fallback[i];
+        }
+      } catch (err) {
+        if (ref.index || !slots.some(Boolean)) throw err;
+        console.warn('[XMD] Could not complete media list', err);
+      }
     }
-    console.debug(`[XMD] ${ref.tweetId}: ${items.length} item(s) via ${source} in ${Math.round(performance.now() - t0)} ms`);
-    if (ref.index) {
-      const one = items.filter((it) => it.index === ref.index);
-      if (one.length) items = one;
-    }
-    return items.map((it) => Object.assign({}, it, { handle: it.handle || ref.handle }));
+    const items = ref.index ? [slots[ref.index - 1]].filter(Boolean) : slots.filter(Boolean);
+    const total = ref.index ? 1 : Math.max(ref.expected, slots.length);
+    if (!items.length) throw new Error('Requested media unavailable or no downloadable MP4 found');
+    console.debug(`[XMD] ${ref.tweetId}: ${items.length}/${total} via ${missing ? 'syndication fallback' : 'Relay'}`);
+    return { items, total };
   }
 
   async function onButton(btn, ref) {
     if (btn.dataset.state === 'busy') return;
     setState(btn, 'busy', 'Looking up media…');
     try {
-      const items = await resolveItems(ref);
-      if (!items.length) throw new Error('No downloadable media found');
+      const { items, total } = await resolveItems(ref);
       // On first use Tampermonkey may show a one-time downloads permission prompt; this waits for it.
       const label = `Downloading ${items.length} file${items.length === 1 ? '' : 's'}…`;
       setState(btn, 'busy', label);
       const n = await downloadItems(items, (pct) => setState(btn, 'busy', `${label} ${pct}%`));
-      setState(btn, 'ok', `Downloading ${n} file${n === 1 ? '' : 's'}`);
-      if (DOWNLOAD_MODE === 'native' && !modeHintShown) {
+      if (n < total) setState(btn, 'partial', `Downloaded ${n} of ${total}. ${total - n} failed or unavailable.`);
+      else setState(btn, 'ok', `Downloaded ${n} file${n === 1 ? '' : 's'}`);
+      if (INFO?.downloadMode === 'native' && !modeHintShown) {
         modeHintShown = true;
         console.info(
           '[XMD] Tampermonkey Download Mode is "Native": each file is fetched completely before the browser shows it. ' +
@@ -316,24 +361,26 @@
   }
 
   function setState(btn, state, title) {
-    clearTimeout(Number(btn.dataset.timer));
+    if (btn.dataset.timer) clearTimeout(Number(btn.dataset.timer));
     btn.dataset.state = state;
     btn.title = title;
-    if (state !== 'busy') {
-      btn.dataset.timer = String(
-        setTimeout(() => {
-          delete btn.dataset.state;
-          btn.title = btn.getAttribute('aria-label');
-        }, 2500)
-      );
-    }
+    btn.setAttribute('aria-label', title);
+    if (state === 'busy') return;
+    btn.dataset.timer = String(setTimeout(() => {
+      delete btn.dataset.state;
+      delete btn.dataset.timer;
+      btn.title = btn.dataset.label;
+      btn.setAttribute('aria-label', btn.title);
+    }, state === 'ok' ? 2500 : 10000));
   }
 
   // ==== UI ================================================================
 
-  const STATUS_HREF = /^\/([A-Za-z0-9_]{1,30})\/status\/(\d+)(?:\/(photo|video)\/(\d+))?\/?$/;
+  const STATUS_HREF = /^(?:https:\/\/(?:x|twitter)\.com)?\/([A-Za-z0-9_]{1,30})\/status\/(\d{1,25})(?:\/(?:photo|video)\/([1-9]\d?))?\/?(?:[?#].*)?$/i;
   const MEDIA_SEL = 'img[src*="//pbs.twimg.com/media/"], img[src*="_video_thumb/"], video';
   const TILE_SEL = 'a[href*="/status/"][href*="/photo/"], a[href*="/status/"][href*="/video/"]';
+  const TILE_HOSTS = `${TILE_SEL}, a[data-xmd-tile]`;
+  const QUOTE_SEL = '[data-testid="quoteTweet"], [data-testid="quote"]';
   const BAR_SEL = '[role="group"]';
   const SVG_NS = 'http://www.w3.org/2000/svg';
   // X's own "icon-share-ios" tray with the arrow flipped to point down: same stroke weight as the other actions.
@@ -348,6 +395,8 @@
   GM_addStyle(`
     .xmd-btn[data-state='busy'] { cursor: progress; opacity: 0.5; }
     .xmd-btn[data-state='ok'] { color: rgb(0, 186, 124) !important; }
+    .xmd-btn[data-state='partial'] { color: #e68a00 !important; }
+    .xmd-btn:focus-visible { outline: 2px solid #1d9bf0; outline-offset: 2px; }
     .xmd-btn[data-state='err'] { color: rgb(244, 33, 46) !important; }
     .xmd-tile-host { position: relative; }
     .xmd-btn--tile {
@@ -359,11 +408,14 @@
     .xmd-btn--tile svg { width: 18px; height: 18px; }
     .xmd-btn--tile:hover, .xmd-btn--tile:focus-visible { background-color: rgba(0, 0, 0, 0.8); }
     a:hover > .xmd-btn--tile, .xmd-btn--tile:focus-visible, .xmd-btn--tile[data-state] { opacity: 1; }
+    @media (hover: none), (pointer: coarse) {
+      .xmd-btn--tile { opacity: 1; width: 40px; height: 40px; }
+    }
   `);
 
   function parseHref(a) {
     const m = a && (a.getAttribute('href') || '').match(STATUS_HREF);
-    return m ? { handle: m[1], tweetId: m[2], index: m[4] ? Number(m[4]) : 0 } : null;
+    return m ? { handle: m[1], tweetId: m[2], index: Number(m[3] || 0) } : null;
   }
 
   /** The article's own tweet id from React props (`tweet.permalink.restId`, a few fibers above <article>). */
@@ -372,28 +424,55 @@
       let fiber = fiberOf(article);
       for (let i = 0; fiber && i < 12; i++, fiber = fiber.return) {
         const p = fiber.memoizedProps;
-        const id = p && p.tweet && p.tweet.permalink && p.tweet.permalink.restId;
+        const id = p?.tweet?.permalink?.restId;
         if (id && ID.test(String(id))) return String(id);
       }
-    } catch {}
+    } catch (err) {
+      console.debug('[XMD] Could not read post props', err);
+    }
     return null;
   }
 
-  /**
-   * The article's own tweet (never the quoted one). Link order is unreliable: on a post's own
-   * page the main timestamp sits below the quoted post. Order: React props -> page URL -> first permalink.
-   */
+  function belongsTo(node, article) {
+    if (node.closest('article') !== article) return false;
+    const quote = node.parentElement?.closest(`${QUOTE_SEL}, div[role="link"]`);
+    if (!quote || !article.contains(quote)) return true;
+    // A media player can itself be a clickable div. Inline quotes contain a permalink.
+    return !quote.matches(QUOTE_SEL) && !quote.querySelector('a[href*="/status/"] time');
+  }
+
+  // A page's URL can identify a parent, not its replies. Never use link order to break a tie.
   function articleRef(article) {
-    const refs = [];
+    if (!article || article.parentElement?.closest(`article, ${QUOTE_SEL}`)) return null;
+    const fiberId = fiberTweetId(article);
+    const links = new Map();
+    const times = new Set();
+    const counts = new Map();
     for (const a of article.querySelectorAll('a[href*="/status/"]')) {
-      if (a.closest('article') !== article) continue;
+      if (!belongsTo(a, article)) continue;
       const ref = parseHref(a);
-      if (ref && !ref.index) refs.push(ref);
+      if (!ref || (fiberId && ref.tweetId !== fiberId)) continue;
+      if (ref.index) {
+        counts.set(ref.tweetId, Math.max(counts.get(ref.tweetId) || 0, ref.index));
+      } else {
+        links.set(ref.tweetId, ref.handle);
+        if (!fiberId && a.querySelector('time')) times.add(ref.tweetId);
+      }
     }
-    const pageId = (location.pathname.match(STATUS_HREF) || [])[2];
-    const wanted = fiberTweetId(article) || (refs.some((r) => r.tweetId === pageId) ? pageId : null);
-    const ref = (wanted && refs.find((r) => r.tweetId === wanted)) || (wanted ? { handle: '', tweetId: wanted } : refs[0]);
-    return ref ? { handle: ref.handle, tweetId: ref.tweetId, index: 0, el: article } : null;
+    const ids = times.size ? times : links;
+    const tweetId = fiberId || (ids.size === 1 && ids.keys().next().value);
+    if (!tweetId) return null;
+    return { tweetId, handle: links.get(tweetId) || '', index: 0, expected: counts.get(tweetId) || 0, el: article };
+  }
+
+  function tileRef(a, refOf = articleRef) {
+    const tile = parseHref(a);
+    if (!tile?.index) return null;
+    const article = a.closest('article');
+    if (!article) return a.closest(QUOTE_SEL) ? null : { ...tile, el: a, expected: tile.index };
+    if (!belongsTo(a, article)) return null;
+    const own = refOf(article);
+    return own?.tweetId === tile.tweetId ? { ...tile, el: article, expected: own.expected } : null;
   }
 
   function makeIcon() {
@@ -415,6 +494,7 @@
   function makeButton(label, variant, resolveRef) {
     const btn = document.createElement('button');
     btn.type = 'button';
+    btn.dataset.label = label;
     btn.title = label;
     btn.setAttribute('aria-label', label);
     if (variant === 'bar') {
@@ -441,91 +521,140 @@
     return btn;
   }
 
+  function hasOwnMedia(article, ref) {
+    for (const media of article.querySelectorAll(MEDIA_SEL)) {
+      if (!belongsTo(media, article)) continue;
+      const link = parseHref(media.closest('a[href*="/status/"]'));
+      if (link && link.tweetId !== ref.tweetId) continue;
+      // Only an explicit empty list is authoritative. A missing field may still be loading.
+      return ref.expected > 0 || relayRecord(ref)?.tw.media_entities2?.__refs?.length !== 0;
+    }
+    return false;
+  }
+
   function mountArticle(article, refOf) {
-    // Cheap checks first: most articles on a scan are already mounted or have no media.
-    for (const w of article.querySelectorAll('.xmd-wrap')) if (w.closest('article') === article) return;
-    if (!article.querySelector(MEDIA_SEL)) return;
-    // Action bar of this article (not of a nested/quoted one).
+    const existing = Array.from(article.querySelectorAll('.xmd-wrap')).find((w) => w.closest('article') === article);
+    if (!existing && !article.querySelector(MEDIA_SEL)) return;
+    const ref = refOf(article);
     let bar = null;
-    for (const g of article.querySelectorAll(BAR_SEL)) {
-      if (g.closest('article') === article && g.querySelector('[data-engagement-action]')) bar = g;
+    if (ref && hasOwnMedia(article, ref)) {
+      for (const g of article.querySelectorAll(BAR_SEL)) {
+        if (belongsTo(g, article) && g.querySelector('[data-engagement-action]')) bar = g;
+      }
+    }
+    if (existing) {
+      if (bar?.contains(existing) && existing.dataset.tweetId === ref.tweetId && existing.firstElementChild) return;
+      existing.remove();
     }
     if (!bar) return;
-    // Media on screen may belong only to a quoted tweet: skip when the store says this tweet has none.
-    const ref = refOf(article);
-    if (ref) {
-      let own = null;
-      try {
-        own = fromRelay(ref.tweetId, article);
-      } catch {}
-      if (own && !own.length) return;
-    }
     const wrap = document.createElement('div');
     wrap.className = 'xmd-wrap';
-    wrap.appendChild(
-      makeButton('Download media', 'bar', (btn) => {
-        const a = btn.closest('article');
-        return a && articleRef(a);
-      })
-    );
+    wrap.dataset.tweetId = ref.tweetId;
+    wrap.appendChild(makeButton('Download media', 'bar', (btn) => articleRef(btn.closest('article'))));
     // Sit next to Bookmark in X's right-hand cluster when present, like Share used to.
     const last = bar.lastElementChild;
     const cluster = last && !last.hasAttribute('data-engagement-action') && last.classList.contains('shrink-0') ? last : bar;
     cluster.appendChild(wrap);
   }
 
-  /** DOM/logic checks only, no layout reads. */
-  function isTileCandidate(a, refOf) {
-    if (a.querySelector(':scope > .xmd-btn--tile')) return false;
-    const tile = parseHref(a);
-    if (!tile) return false;
-    // Inside a post, only its own photos: quoted posts render as a nested <article>,
-    // and their media links carry the quoted id.
-    const article = a.closest('article');
-    if (article && article.parentElement && article.parentElement.closest('article')) return false;
-    const own = article && refOf(article);
-    return !(own && own.tweetId !== tile.tweetId);
+  function mountTiles(anchors, refOf) {
+    // Clean up recycled anchors before reading layout for new buttons.
+    const candidates = [];
+    const fit = [];
+    for (const a of anchors) {
+      const ref = tileRef(a, refOf);
+      const key = ref && `${ref.tweetId}:${ref.index}`;
+      if (a.dataset.xmdTile) {
+        const old = a.querySelector(':scope > .xmd-btn--tile');
+        if (old && key === a.dataset.xmdTile) continue;
+        old?.remove();
+        a.classList.remove('xmd-tile-host');
+        delete a.dataset.xmdTile;
+      }
+      if (ref) candidates.push([a, key]);
+    }
+    for (const [a, key] of candidates) {
+      const r = a.getBoundingClientRect();
+      if (r.width < 40 || r.height < 40) {
+        if (!r.width || !r.height) pendingSize?.observe(a);
+        continue;
+      }
+      pendingSize?.unobserve(a);
+      fit.push([a, key, getComputedStyle(a).position === 'static']);
+    }
+    for (const [a, key, isStatic] of fit) {
+      a.dataset.xmdTile = key;
+      if (isStatic) a.classList.add('xmd-tile-host');
+      a.appendChild(makeButton('Download this item', 'tile', (btn) => tileRef(btn.closest('a'))));
+    }
   }
 
-  function mountTiles(refOf) {
-    const todo = [];
-    for (const a of document.querySelectorAll(TILE_SEL)) if (isTileCandidate(a, refOf)) todo.push(a);
-    // All layout reads first, then all writes: one reflow per scan instead of one per tile.
-    const fit = [];
-    for (const a of todo) {
-      const r = a.getBoundingClientRect();
-      if (r.width < 40 || r.height < 40) continue; // text links, not media
-      fit.push([a, getComputedStyle(a).position === 'static']);
-    }
-    for (const [a, isStatic] of fit) {
-      if (isStatic) a.classList.add('xmd-tile-host');
-      a.appendChild(
-        makeButton('Download this item', 'tile', (btn) => {
-          const host = btn.closest('a');
-          const ref = parseHref(host);
-          return ref && Object.assign(ref, { el: host });
-        })
-      );
-    }
+  // Only the initial discovery walks the document. Batch subsequent work by containing post.
+  const dirty = new Set();
+  let scanTimer = 0;
+  function scheduleScan() {
+    if (dirty.size && !scanTimer) scanTimer = setTimeout(scan, 100);
   }
+
+  const pendingSize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver((entries) => {
+    for (const { target, contentRect } of entries) {
+      if (target.isConnected && (!contentRect.width || !contentRect.height)) continue;
+      pendingSize.unobserve(target);
+      if (target.isConnected) dirty.add(target);
+    }
+    scheduleScan();
+  });
 
   function scan() {
-    // articleRef per article once per scan (bar + every tile of the post share it).
+    scanTimer = 0;
+    const anchors = new Set();
     const refs = new Map();
     const refOf = (article) => {
       if (!refs.has(article)) refs.set(article, articleRef(article));
       return refs.get(article);
     };
-    for (const article of document.querySelectorAll('article')) mountArticle(article, refOf);
-    mountTiles(refOf);
+    for (const node of dirty) {
+      if (!node.isConnected) continue;
+      if (node.matches('article')) {
+        mountArticle(node, refOf);
+        for (const a of node.querySelectorAll(TILE_HOSTS)) anchors.add(a);
+      } else {
+        anchors.add(node);
+      }
+    }
+    dirty.clear();
+    mountTiles(anchors, refOf);
   }
 
-  let scanTimer = 0;
-  new MutationObserver(() => {
-    if (!scanTimer) scanTimer = setTimeout(() => ((scanTimer = 0), scan()), 200);
-  }).observe(document.body || document.documentElement, { childList: true, subtree: true });
+  const CANDIDATES = `article, ${TILE_HOSTS}`;
+  function discover(root) {
+    if (root.matches(CANDIDATES)) dirty.add(root);
+    for (const node of root.querySelectorAll(CANDIDATES)) dirty.add(node);
+  }
+
+  new MutationObserver((changes) => {
+    for (const { target, type, addedNodes, removedNodes } of changes) {
+      if (type === 'childList' && !removedNodes.length && addedNodes.length === 1 &&
+          addedNodes[0].matches?.('.xmd-wrap, .xmd-btn')) continue;
+      const article = target.closest('article');
+      if (article) {
+        dirty.add(article);
+        continue;
+      }
+      const host = target.closest(TILE_HOSTS);
+      if (host) dirty.add(host);
+      for (const node of addedNodes) {
+        if (node.nodeType === Node.ELEMENT_NODE) discover(node);
+      }
+    }
+    scheduleScan();
+  }).observe(document.body || document.documentElement, {
+    childList: true, subtree: true, attributes: true,
+    attributeFilter: ['href', 'src', 'poster', 'role', 'data-testid', 'data-engagement-action'],
+  });
+  discover(document.documentElement);
   scan();
-  console.info(`[XMD] X Media Downloader ${VERSION} loaded`);
+  console.info(`[XMD] X Media Downloader ${INFO?.script?.version || ''} loaded`);
 
   // ==== settings ==========================================================
 
@@ -536,8 +665,8 @@
     ['index', 'media number (0, 1, …)'],
     ['ext', 'jpg / png / mp4'],
     ['kind', 'image / video / gif'],
-    ['date', 'post date YYYY-MM-DD'],
-    ['time', 'post time HHMMSS'],
+    ['date', 'post date YYYY-MM-DD (local time)'],
+    ['time', 'post time HHMMSS (local time)'],
   ];
   const SAMPLE = { handle: 'XDevelopers', tweetId: '1866000000000000000', index: 1, ext: 'jpg', kind: 'image' };
 
@@ -560,9 +689,12 @@
       el('style', {
         textContent: `
         :host { all: initial; }
-        .backdrop { position: fixed; inset: 0; z-index: 2147483647; display: flex; align-items: center; justify-content: center;
-          background: ${light ? 'rgba(0,0,0,.4)' : 'rgba(91,112,131,.4)'}; font: 15px -apple-system, "Segoe UI", system-ui, sans-serif; }
-        .panel { width: min(480px, calc(100vw - 32px)); box-sizing: border-box; padding: 24px; border-radius: 16px;
+        dialog[open] { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+          width: 100%; height: 100%; max-width: none; max-height: none; padding: 0; margin: 0; border: 0;
+          background: transparent; font: 15px -apple-system, "Segoe UI", system-ui, sans-serif; }
+        dialog::backdrop { background: ${light ? 'rgba(0,0,0,.4)' : 'rgba(91,112,131,.4)'}; }
+        .panel { width: min(480px, calc(100% - 32px)); max-height: calc(100% - 32px); overflow: auto;
+          overscroll-behavior: contain; box-sizing: border-box; padding: 24px; border-radius: 16px;
           background: ${light ? '#fff' : '#000'}; color: ${light ? '#0f1419' : '#e7e9ea'};
           box-shadow: 0 0 15px ${light ? 'rgba(101,119,134,.2)' : 'rgba(255,255,255,.2)'}; }
         h2 { margin: 0 0 4px; font-size: 20px; font-weight: 800; }
@@ -577,7 +709,8 @@
           border: 1px solid ${border}; }
         .token:hover { background: rgba(29,155,240,.1); border-color: #1d9bf0; color: #1d9bf0; }
         .hint { font-size: 13px; color: #71767b; margin: 8px 0 0; line-height: 1.5; }
-        .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 22px; }
+        .row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 22px; }
+        button:focus-visible { outline: 2px solid #1d9bf0; outline-offset: 2px; }
         .btn { all: unset; cursor: pointer; padding: 0 16px; height: 36px; line-height: 36px; border-radius: 9999px; font-weight: 700; font-size: 14px; }
         .primary { background: ${light ? '#0f1419' : '#eff3f4'}; color: ${light ? '#fff' : '#0f1419'}; }
         .primary:hover { opacity: .9; }
@@ -587,28 +720,28 @@
       })
     );
 
-    const input = el('input', { value: getTemplate(), spellcheck: false });
+    const input = el('input', { id: 'template', value: getTemplate(), spellcheck: false, autofocus: true });
     const preview = el('div', { className: 'preview' });
     const hint = el('p', { className: 'hint', textContent: 'Click a token to insert it. Use / for subfolders.' });
+    const template = () => input.value.trim() || DEFAULT_TEMPLATE;
     const render = () => {
-      let path;
-      try {
-        path = buildPath(input.value || DEFAULT_TEMPLATE, SAMPLE);
-      } catch {
-        path = '—';
-      }
-      preview.textContent = 'Downloads/' + path;
+      preview.textContent = 'Downloads/' + buildPath(template(), SAMPLE);
     };
-    const close = () => host.remove();
+    const close = () => {
+      dialog.close();
+      host.remove();
+    };
     const save = () => {
-      GM_setValue('filenameTemplate', input.value.trim() || DEFAULT_TEMPLATE);
+      GM_setValue('filenameTemplate', template());
       close();
     };
 
     const tokens = el('div', { className: 'tokens' });
     for (const [name, desc] of TOKENS) {
       const chip = el('button', { className: 'token', type: 'button', textContent: `{${name}}`, title: desc });
-      chip.addEventListener('mouseenter', () => (hint.textContent = `{${name}}: ${desc}`));
+      const describe = () => (hint.textContent = `{${name}}: ${desc}`);
+      chip.addEventListener('mouseenter', describe);
+      chip.addEventListener('focus', describe);
       chip.addEventListener('click', () => {
         const s = input.selectionStart ?? input.value.length;
         input.setRangeText(`{${name}}`, s, input.selectionEnd ?? s, 'end');
@@ -630,15 +763,15 @@
     btnSave.addEventListener('click', save);
     input.addEventListener('input', render);
 
-    const backdrop = el(
-      'div',
-      { className: 'backdrop' },
+    const dialog = el(
+      'dialog',
+      { ariaLabel: 'X Media Downloader settings' },
       el(
         'div',
         { className: 'panel' },
         el('h2', { textContent: 'X Media Downloader' }),
         el('p', { className: 'sub', textContent: 'Filename format, relative to your Downloads folder.' }),
-        el('label', { textContent: 'Filename template' }),
+        el('label', { htmlFor: 'template', textContent: 'Filename template' }),
         input,
         preview,
         tokens,
@@ -646,16 +779,25 @@
         el('div', { className: 'row' }, btnDefault, btnCancel, btnSave)
       )
     );
-    backdrop.addEventListener('mousedown', (e) => e.target === backdrop && close());
+    dialog.addEventListener('click', (e) => e.target === dialog && close());
+    dialog.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      close();
+    });
     // Keep X's keyboard shortcuts (j/k/l, …) away from the text field.
     root.addEventListener('keydown', (e) => {
       e.stopPropagation();
-      if (e.key === 'Escape') close();
-      else if (e.key === 'Enter') save();
+      if (e.isComposing) return;
+      if (e.key === 'Escape' || (e.key === 'Enter' && e.target === input)) {
+        e.preventDefault();
+        if (e.key === 'Escape') close();
+        else save();
+      }
     });
-    root.append(backdrop);
+    root.append(dialog);
     render();
     document.body.append(host);
+    dialog.showModal();
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
   }
