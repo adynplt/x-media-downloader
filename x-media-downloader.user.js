@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Media Downloader
 // @namespace    x-media-downloader
-// @version      3.4.0
+// @version      3.4.1
 // @description  One-click download of original-quality photos, videos and GIFs on x.com.
 // @author       adynplt
 // @license      MIT
@@ -127,9 +127,13 @@
   function relayRecord(ref) {
     try {
       let fiber = fiberOf(ref.el);
-      for (let i = 0; fiber && i < 256; i++, fiber = fiber.return) {
+      for (let i = 0; fiber && i < 2048; i++, fiber = fiber.return) {
         const props = fiber.memoizedProps;
-        const env = props?.value?.environment || props?.environment;
+        const env =
+          props?.value?.environment ||
+          props?.environment ||
+          props?.queryRef?.environment ||
+          props?.firstQueryRef?.environment;
         if (typeof env?.getStore !== 'function') continue;
         const src = env.getStore().getSource();
         const tw = src.get(btoa('Tweet:' + ref.tweetId));

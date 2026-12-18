@@ -223,6 +223,21 @@ test('a replaced Relay environment is used on the next click', async t => {
   assert.match(app.downloads[1].url, /P9/);
 });
 
+test('finds Relay environment past 256 fiber hops and on queryRef/firstQueryRef', async t => {
+  for (const [depth, prop] of [[327, 'value'], [106, 'queryRef'], [112, 'firstQueryRef']]) {
+    const app = page(t, article(tile(1)), { media: [photo(1)], status: 403 });
+    const el = app.document.querySelector('article');
+    const env = el.__reactFiber$test.memoizedProps.environment;
+    let node = { memoizedProps: { [prop]: { environment: env } } };
+    for (let i = 0; i < depth; i++) node = { memoizedProps: {}, return: node };
+    el.__reactFiber$test = node;
+    app.bar().click();
+    await settle();
+    assert.equal(app.downloads.length, 1, `${prop} at depth ${depth}`);
+    assert.equal(app.requests.length, 0, `${prop} should not fall back`);
+  }
+});
+
 test('late src, href changes and inserted posts update only affected DOM', async t => {
   const app = page(t, article('<a><img></a>') + article(tile(1, '222'), '222'));
   const [first, other] = app.document.querySelectorAll('article');
