@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Media Downloader
 // @namespace    x-media-downloader
-// @version      3.4.1
+// @version      3.4.2
 // @description  One-click download of original-quality photos, videos and GIFs on x.com.
 // @author       adynplt
 // @license      MIT
@@ -22,6 +22,7 @@
 // @connect      cdn.syndication.twimg.com
 // @connect      pbs.twimg.com
 // @connect      video.twimg.com
+// @connect      video-cf.twimg.com
 // ==/UserScript==
 
 /*
@@ -40,7 +41,7 @@
   const INFO = typeof GM_info === 'undefined' ? null : GM_info;
   const DEFAULT_TEMPLATE = 'twitter_media_harvest/{tweetId}.{ext}';
   const ID = /^\d{1,25}$/;
-  const MEDIA_HOSTS = new Set(['pbs.twimg.com', 'video.twimg.com']);
+  const MEDIA_HOSTS = new Set(['pbs.twimg.com', 'video.twimg.com', 'video-cf.twimg.com']);
   const TWITTER_EPOCH = 1288834974657n;
 
   // Firefox runs userscripts in a sandbox; page-set properties (React fibers) need the waiver.

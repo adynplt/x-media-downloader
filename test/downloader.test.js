@@ -203,6 +203,24 @@ test('bitrate wins, then resolution; GIFs without bitrate still choose the large
   assert.equal(app.requests.length, 0);
 });
 
+test('accepts video-cf.twimg.com MP4 variants from Relay without fallback', async t => {
+  const media = [{
+    type: 'video',
+    ext_media_availability: { status: 'Available' },
+    video_info: { variants: [
+      { content_type: 'application/x-mpegURL', url: 'https://video-cf.twimg.com/amplify_video/1/pl/a.m3u8' },
+      { content_type: 'video/mp4', url: 'https://video-cf.twimg.com/amplify_video/1/vid/avc1/480x270/a.mp4', bitrate: 256000 },
+      { content_type: 'video/mp4', url: 'https://video-cf.twimg.com/amplify_video/1/vid/avc1/1280x720/b.mp4', bitrate: 832000 },
+    ] },
+  }];
+  const app = page(t, article('<video></video>'), { media, status: 403 });
+  app.bar().click();
+  await settle();
+  assert.equal(app.downloads.length, 1);
+  assert.match(app.downloads[0].url, /^https:\/\/video-cf\.twimg\.com\/.*1280x720/);
+  assert.equal(app.requests.length, 0);
+});
+
 test('no MP4 triggers fallback, then a visible error instead of a silent skip', async t => {
   const media = [{ type: 'video', video_info: { variants: [{ content_type: 'application/x-mpegURL' }] } }];
   const app = page(t, article('<video></video>'), { media, fallback: media });
